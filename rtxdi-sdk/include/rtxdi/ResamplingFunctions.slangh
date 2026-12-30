@@ -165,6 +165,120 @@ void RTXDI_SkipSingleLightRng(inout RAB_RandomSamplerState rng, uint16_t lightId
   RAB_SkipRandoms(rng, 2);
 }
 
+// Resamples range.sampleCount candidates of one light type into a reservoir finalized to M = 1.
+// Consumes 1 + 4 * range.sampleCount random numbers.
+RTXDI_Reservoir RTXDI_SampleRandomLightsOfType(
+  inout RAB_RandomSamplerState rng,
+  RAB_Surface surface,
+  uint lightType,
+  RTXDI_LightRange range,
+  uint16_t excludeLightIdx,
+  uint8_t excludePortalIdx,
+  float totalPortalPdf,
+  float4 sampleThreshold,
+  out RAB_LightSample selectedSample)
+{
+  RTXDI_Reservoir state = RTXDI_EmptyReservoir();
+  selectedSample = RAB_EmptyLightSample();
+
+  // PDF of selecting any light in this range from the overall pool of lights of all types,
+  // taking into account the different sample counts per type.
+  const float rangeInvSourcePdf = float(range.count);
+
+  // Begin strided sampling by selecting a random starting light
+  float lightIndex = RAB_GetNextRandom(rng) * range.count;
+  const float stride = max(1.0f, float(range.count) / float(range.sampleCount));
+
+  for (uint i = 0; i < range.sampleCount; i++)
+  {
+    const uint rndLight = uint(lightIndex) + range.firstIndex;
+    const float2 lightUV = float2(RAB_GetNextRandom(rng), RAB_GetNextRandom(rng));
+    const float risRnd = RAB_GetNextRandom(rng);
+
+    // Randomly turn a light into virtual light to get cross portal samples
+
+    uint portalIdx = RTXDI_INVALID_PORTAL_INDEX;
+    float invSourcePdf = rangeInvSourcePdf;
+#if RTXDI_NO_PORTALS
+    RAB_GetNextRandom(rng);
+#else
+    const float portalProbability = totalPortalPdf;
+    float randPortal = RAB_GetNextRandom(rng);
+    if (randPortal >= portalProbability)
+    {
+      invSourcePdf /= (1.0 - portalProbability);
+    }
+    else
+    {
+      randPortal /= portalProbability;
+      invSourcePdf = invSourcePdf / portalProbability;
+
+      [unroll]
+      for(int i = 0; i < RTXDI_MAX_PORTAL_COUNT; ++i)
+      {
+        if (randPortal < sampleThreshold[i])
+        {
+          portalIdx = i;
+          float portalPdf = (i == 0) ? sampleThreshold[0] : sampleThreshold[i] - sampleThreshold[i-1];
+          invSourcePdf /= portalPdf;
+          break;
+        }
+      }
+    }
+#endif
+
+    if (rndLight != excludeLightIdx || portalIdx != excludePortalIdx)
+    {
+      RAB_Surface localSurface = surface;
+
+      // If a light is virtual, transform the surface to virtual light space
+
+#if !RTXDI_NO_PORTALS
+      if (portalIdx != RTXDI_INVALID_PORTAL_INDEX)
+      {
+        RAB_TransformSurface(localSurface, RAB_GetPortalTransform(uint8_t(portalIdx)));
+      }
+#endif
+
+      // Sample the light
+
+      // Note: lightType comes from the caller's loop, not memoryPolymorphicLight, so that the compiler
+      // can effectively unroll the loop and remove the switch from decodedPolymorphicLightSampleArea
+      RAB_LightSample candidateSample = RAB_GetLightSampleWithTypeHint(rndLight, lightUV, lightType, localSurface);
+
+      // Calculate the weight (targetPdf)
+
+      float targetPdf = RAB_GetLightSampleTargetPdfForSurface(candidateSample, localSurface);
+
+      // Check if this light should be selected
+
+      bool selected = RTXDI_StreamSample(state, rndLight, portalIdx, lightUV, risRnd, targetPdf, invSourcePdf);
+
+      if (selected) {
+        selectedSample = candidateSample;
+      }
+    }
+    else
+    {
+      // rejected light also contributes a null sample
+      state.M += uint16_t(1);
+    }
+
+    // Accumulate and wrap the light index
+
+    lightIndex += stride;
+
+    if (lightIndex >= range.count)
+    {
+      lightIndex -= range.count;
+    }
+  }
+
+  RTXDI_FinalizeResampling(state, 1.0, state.M);
+  state.M = 1;
+  return state;
+}
+
 void RTXDI_SampleRandomLights(
   inout RTXDI_Reservoir state,
   inout RAB_RandomSamplerState rng,
@@ -174,8 +288,8 @@ void RTXDI_SampleRandomLights(
   bool testVisibility)
 {
   // Get importance sampling parameters for portals, assume <= 4 portals
-  float totalPortalPdf;
-  float4 sampleThreshold;
+  float totalPortalPdf = 0.0f;
+  float4 sampleThreshold = float4(0.0f);
   RAB_GetPortalSamplingProbablity(surface, totalPortalPdf, sampleThreshold);
 
   RAB_LightSample selectedSample = RAB_EmptyLightSample();
@@ -187,105 +301,10 @@ void RTXDI_SampleRandomLights(
     if (range.count == 0)
       continue;
 
-    RTXDI_Reservoir localState = RTXDI_EmptyReservoir();
     RAB_LightSample localSelectedSample = RAB_EmptyLightSample();
+    const RTXDI_Reservoir localState = RTXDI_SampleRandomLightsOfType(rng, surface, lightType, range,
+      excludeLightIdx, excludePortalIdx, totalPortalPdf, sampleThreshold, localSelectedSample);
 
-    // PDF of selecting any light in this range from the overall pool of lights of all types,
-    // taking into account the different sample counts per type.
-    const float rangeInvSourcePdf = float(range.count);
-
-    // Begin strided sampling by selecting a random starting light
-    float lightIndex = RAB_GetNextRandom(rng) * range.count;
-    const float stride = max(1.0f, float(range.count) / float(range.sampleCount));
-
-    for (uint i = 0; i < range.sampleCount; i++)
-    {
-      const uint rndLight = uint(lightIndex) + range.firstIndex;
-      const float2 lightUV = float2(RAB_GetNextRandom(rng), RAB_GetNextRandom(rng));
-      const float risRnd = RAB_GetNextRandom(rng);
-
-      // Randomly turn a light into virtual light to get cross portal samples
-
-      uint portalIdx = RTXDI_INVALID_PORTAL_INDEX;
-      float invSourcePdf = rangeInvSourcePdf;
-#if RTXDI_NO_PORTALS
-      RAB_GetNextRandom(rng);
-#else
-      const float portalProbability = totalPortalPdf;
-      float randPortal = RAB_GetNextRandom(rng);
-      if (randPortal >= portalProbability)
-      {
-        invSourcePdf /= (1.0 - portalProbability);
-      }
-      else
-      {
-        randPortal /= portalProbability;
-        invSourcePdf = invSourcePdf / portalProbability;
-
-        [unroll]
-        for(int i = 0; i < RTXDI_MAX_PORTAL_COUNT; ++i)
-        {
-          if (randPortal < sampleThreshold[i])
-          {
-            portalIdx = i;
-            float portalPdf = (i == 0) ? sampleThreshold[0] : sampleThreshold[i] - sampleThreshold[i-1];
-            invSourcePdf /= portalPdf;
-            break;
-          }
-        }
-      }
-#endif
-
-      if (rndLight != excludeLightIdx || portalIdx != excludePortalIdx)
-      {
-        RAB_Surface localSurface = surface;
-
-        // If a light is virtual, transform the surface to virtual light space
-
-#if !RTXDI_NO_PORTALS
-        if (portalIdx != RTXDI_INVALID_PORTAL_INDEX)
-        {
-          RAB_TransformSurface(localSurface, RAB_GetPortalTransform(uint8_t(portalIdx)));
-        }
-#endif
-
-        // Sample the light
-
-        // Note: lightType comes from the loop, not memoryPolymorphicLight, so that the compiler
-        // can effectively unroll the loop and remove the switch from decodedPolymorphicLightSampleArea
-        RAB_LightSample candidateSample = RAB_GetLightSampleWithTypeHint(rndLight, lightUV, lightType, localSurface);
-
-        // Calculate the weight (targetPdf)
-
-        float targetPdf = RAB_GetLightSampleTargetPdfForSurface(candidateSample, localSurface);
-
-        // Check if this light should be selected
-
-        bool selected = RTXDI_StreamSample(localState, rndLight, portalIdx, lightUV, risRnd, targetPdf, invSourcePdf);
-
-        if (selected) {
-          localSelectedSample = candidateSample;
-        }
-      }
-      else
-      {
-        // rejected light also contributes a null sample
-        localState.M += uint16_t(1);
-      }
-
-      // Accumulate and wrap the light index
-
-      lightIndex += stride;
-
-      if (lightIndex >= range.count)
-      {
-        lightIndex -= range.count;
-      }
-    }
-
-    RTXDI_FinalizeResampling(localState, 1.0, localState.M);
-    localState.M = 1;
-    
     const float risRnd = RAB_GetNextRandom(rng);
     if (RTXDI_CombineReservoirs(state, localState, risRnd, localState.targetPdf))
       selectedSample = localSelectedSample;
@@ -294,6 +313,46 @@ void RTXDI_SampleRandomLights(
   if (testVisibility)
   {
     RTXDI_UpdateReservoirVisibility(state, selectedSample, surface);
+  }
+}
+
+// Same candidates and random number consumption as RTXDI_SampleRandomLights, but light types whose bit
+// is set in secondaryLightTypeMask resample into secondaryState and all others into primaryState.
+// Neither reservoir is visibility tested, and both have M = 1 per contributing light type.
+void RTXDI_SampleRandomLightsSplit(
+  inout RTXDI_Reservoir primaryState,
+  inout RTXDI_Reservoir secondaryState,
+  inout RAB_RandomSamplerState rng,
+  RAB_Surface surface,
+  uint16_t excludeLightIdx,
+  uint8_t excludePortalIdx,
+  uint secondaryLightTypeMask)
+{
+  // Get importance sampling parameters for portals, assume <= 4 portals
+  float totalPortalPdf = 0.0f;
+  float4 sampleThreshold = float4(0.0f);
+  RAB_GetPortalSamplingProbablity(surface, totalPortalPdf, sampleThreshold);
+
+  [unroll]
+  for (uint lightType = 0; lightType < RAB_GetLightTypeCount(); ++lightType)
+  {
+    RTXDI_LightRange range = RAB_GetLightRange(lightType);
+    if (range.count == 0)
+      continue;
+
+    RAB_LightSample localSelectedSample = RAB_EmptyLightSample();
+    const RTXDI_Reservoir localState = RTXDI_SampleRandomLightsOfType(rng, surface, lightType, range,
+      excludeLightIdx, excludePortalIdx, totalPortalPdf, sampleThreshold, localSelectedSample);
+
+    const float risRnd = RAB_GetNextRandom(rng);
+    if ((secondaryLightTypeMask >> lightType) & 1u)
+    {
+      RTXDI_CombineReservoirs(secondaryState, localState, risRnd, localState.targetPdf);
+    }
+    else
+    {
+      RTXDI_CombineReservoirs(primaryState, localState, risRnd, localState.targetPdf);
+    }
   }
 }
 
