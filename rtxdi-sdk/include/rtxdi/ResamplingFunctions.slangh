@@ -288,8 +288,8 @@ void RTXDI_SampleRandomLights(
   bool testVisibility)
 {
   // Get importance sampling parameters for portals, assume <= 4 portals
-  float totalPortalPdf;
-  float4 sampleThreshold;
+  float totalPortalPdf = 0.0f;
+  float4 sampleThreshold = float4(0.0f);
   RAB_GetPortalSamplingProbablity(surface, totalPortalPdf, sampleThreshold);
 
   RAB_LightSample selectedSample = RAB_EmptyLightSample();
@@ -301,7 +301,7 @@ void RTXDI_SampleRandomLights(
     if (range.count == 0)
       continue;
 
-    RAB_LightSample localSelectedSample;
+    RAB_LightSample localSelectedSample = RAB_EmptyLightSample();
     const RTXDI_Reservoir localState = RTXDI_SampleRandomLightsOfType(rng, surface, lightType, range,
       excludeLightIdx, excludePortalIdx, totalPortalPdf, sampleThreshold, localSelectedSample);
 
@@ -329,8 +329,8 @@ void RTXDI_SampleRandomLightsSplit(
   uint secondaryLightTypeMask)
 {
   // Get importance sampling parameters for portals, assume <= 4 portals
-  float totalPortalPdf;
-  float4 sampleThreshold;
+  float totalPortalPdf = 0.0f;
+  float4 sampleThreshold = float4(0.0f);
   RAB_GetPortalSamplingProbablity(surface, totalPortalPdf, sampleThreshold);
 
   [unroll]
@@ -340,7 +340,7 @@ void RTXDI_SampleRandomLightsSplit(
     if (range.count == 0)
       continue;
 
-    RAB_LightSample localSelectedSample;
+    RAB_LightSample localSelectedSample = RAB_EmptyLightSample();
     const RTXDI_Reservoir localState = RTXDI_SampleRandomLightsOfType(rng, surface, lightType, range,
       excludeLightIdx, excludePortalIdx, totalPortalPdf, sampleThreshold, localSelectedSample);
 
