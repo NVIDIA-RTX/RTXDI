@@ -423,6 +423,11 @@ void UIData::ApplyReSTIRPTPreset()
         break;
     }
 
+    // The NEE initial sampling parameters consumed by the renderer are otherwise only synced from
+    // neeLocalLightSampling while the (conditionally shown) NEE UI section is drawn.
+    lightingSettings.ptParameters.nee.initialSamplingParams.localLightSamplingMode = restirPT.neeLocalLightSampling.localLightSamplingMode;
+    lightingSettings.ptParameters.nee.initialSamplingParams.numLocalLightSamples = restirPT.neeLocalLightSampling.GetSelectedLocalLightSampleCount();
+
     NormalizeDISpatialSampleCounts();
 }
 
