@@ -441,7 +441,7 @@ bool ShouldRecordEnvironmentMapLightSample(const RTXDI_PathTracerContext<PTConte
 
     // Sample env map on miss when it couldn't have been sampled by the NEE
     //     for the previous surface.
-    if(g_Const.pt.lightSamplingMode == IsNeeOnlySamplingEnabled())
+    if(IsNeeOnlySamplingEnabled())
     {
         return g_Const.pt.nee.initialSamplingParams.numEnvironmentSamples == 0;
     }
